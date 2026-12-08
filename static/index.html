@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jetson Vision · live detection</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9;
+    --surface: #ffffff;
+    --ink: #191919;
+    --ink-2: #666666;
+    --grid: #e7e7e7;
+    --axis: #c2c2c2;
+    --ring: rgba(11, 11, 11, 0.10);
+    --s1: #257de0;   /* categorical slots, fixed order */
+    --s2: #f47230;
+    --s3: #00b894;
+    --s4: #f2a600;
+    --muted: #d4d4d4;
+    --good: #0aac23;
+    --warning: #fbb315;
+    --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b;
+      --surface: #191919;
+      --ink: #efefef;
+      --ink-2: #9c9c9c;
+      --grid: #303030;
+      --axis: #474747;
+      --ring: rgba(255, 255, 255, 0.10);
+      --s1: #338ced;
+      --s2: #e76624;
+      --s3: #00a888;
+      --s4: #d28e05;
+      --muted: #474747;
+    }
+  }
+  /* series identity: one class per entity, used by bars, lines, dots, legend and tooltip keys */
+  .c-person, .c-s1 { --c: var(--s1); }
+  .c-other, .c-s2 { --c: var(--s2); }
+  .c-s3 { --c: var(--s3); }
+  .c-s4 { --c: var(--s4); }
+  .c-muted { --c: var(--muted); }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding: 20px 24px 12px;
+  }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+  .sub, .note { color: var(--ink-2); font-size: 13px; }
+  .head-right { display: flex; align-items: center; gap: 16px; }
+  .status { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 13px; white-space: nowrap; }
+  .status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); }
+  .status.live .dot { background: var(--good); }
+  .status.down .dot { background: var(--critical); }
+
+  /* model switch */
+  .switch { display: inline-flex; padding: 3px; gap: 2px; background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; }
+  .switch button {
+    border: 0; border-radius: 7px; padding: 6px 12px; background: transparent; color: var(--ink-2);
+    font: inherit; font-size: 13px; cursor: pointer; text-align: left; line-height: 1.25;
+  }
+  .switch button small { display: block; font-size: 11px; opacity: 0.8; }
+  .switch button:hover { color: var(--ink); }
+  .switch button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+
+  main {
+    display: grid; gap: 16px; padding: 0 24px 24px;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 400px);
+    align-items: start;
+  }
+  @media (max-width: 980px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .side { display: grid; gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; padding: 16px; }
+  .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+
+  /* live video + D3 overlay */
+  .video { position: relative; aspect-ratio: 16 / 9; background: #0b0b0b; border-radius: 8px; overflow: hidden; }
+  .video canvas, .video svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .video .wait { position: absolute; inset: 0; display: grid; place-items: center; color: #9c9c9c; }
+  .det .box { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .det.person .box { stroke: var(--s1); }
+  .det.other .box { stroke: var(--s2); }
+  .det.person .chip { fill: var(--s1); }
+  .det.other .chip { fill: var(--s2); }
+  .det text, .d3chip text { fill: #ffffff; font: 600 15px system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .d3chip rect { fill: rgba(11, 11, 11, 0.72); }
+  .video-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
+
+  /* legends */
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { display: inline-block; flex: none; }
+  .legend .box-key { width: 12px; height: 10px; border: 2px solid var(--c); border-radius: 2px; }
+  .legend .bar-key { width: 12px; height: 10px; border-radius: 2px; background: var(--c); }
+  .legend .line-key { width: 14px; height: 2px; border-radius: 1px; background: var(--c); }
+
+  /* stat tiles */
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px 12px; }
+  .tile .label { color: var(--ink-2); font-size: 13px; }
+  .tile .value { font-size: 24px; font-weight: 600; line-height: 1.2; }
+  .tile.hero { grid-column: 1 / -1; }
+  .tile.hero .value { font-size: 56px; line-height: 1; margin-top: 4px; }
+  .unit { font-size: 14px; font-weight: 400; color: var(--ink-2); margin-left: 2px; }
+
+  /* charts */
+  svg.chart { display: block; width: 100%; overflow: visible; }
+  .chart text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .chart .value-label { fill: var(--ink); font-weight: 600; }
+  .chart .row-label { fill: var(--ink); }
+  .chart .gridline { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+  .chart .baseline { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
+  .chart .track { fill: var(--grid); }
+  .bar { fill: var(--c); }
+  .row:hover .bar, .row:focus .bar { filter: brightness(1.12); }
+  .row:focus { outline: none; }
+  .row:focus .hit { stroke: var(--axis); }
+  .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .end { fill: var(--c); stroke: var(--surface); stroke-width: 2; }
+  .crosshair { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
+  .empty { fill: var(--ink-2); font-size: 13px; }
+  .choice-block + .choice-block { margin-top: 14px; }
+  .choice-head { display: flex; justify-content: space-between; gap: 8px; }
+
+  /* ask your own question */
+  .ask { display: flex; gap: 8px; margin-top: 12px; }
+  .ask input {
+    flex: 1; min-width: 0; padding: 7px 10px; font: inherit; font-size: 13px; color: var(--ink);
+    background: var(--page); border: 1px solid var(--ring); border-radius: 8px;
+  }
+  .ask button {
+    padding: 7px 12px; font: inherit; font-size: 13px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--ring); background: var(--surface); color: var(--ink);
+  }
+  .ask button[type="submit"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  .notice { color: var(--ink-2); font-size: 13px; margin-top: 8px; }
+
+  details { margin-top: 12px; color: var(--ink-2); font-size: 13px; }
+  summary { cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; color: var(--ink); font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--grid); font-size: 13px; }
+  th { color: var(--ink-2); font-weight: 500; }
+  td.num, th.num { text-align: right; }
+
+  /* tooltip */
+  .tooltip {
+    position: fixed; left: 0; top: 0; z-index: 10; pointer-events: none; max-width: 280px;
+    background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); min-width: 120px;
+  }
+  .tip-head { color: var(--ink-2); margin-bottom: 4px; }
+  .tip-row { display: flex; align-items: center; gap: 6px; }
+  .tip-row strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .tip-row .tip-label { color: var(--ink-2); }
+  .tip-row .key { width: 12px; height: 2px; border-radius: 1px; background: var(--c); flex: none; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Jetson Vision</h1>
+    <div class="sub" id="sub">Live vision on the Jetson Orin Nano</div>
+  </div>
+  <div class="head-right">
+    <div class="switch" role="group" aria-label="Model">
+      <button type="button" id="mode-yolo" aria-pressed="true">YOLO26n<small>object detection</small></button>
+      <button type="button" id="mode-d3" aria-pressed="false">D3<small id="d3-switch-note">decisions</small></button>
+    </div>
+    <div class="status" id="status" role="status" aria-live="polite"><span class="dot"></span><span id="status-text">Connecting…</span></div>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>Live camera</h2>
+      <span class="note" id="video-note"></span>
+    </div>
+    <div class="video" id="video">
+      <canvas id="frame" width="960" height="540"></canvas>
+      <svg id="overlay" viewBox="0 0 960 540" role="img" aria-label="Detected objects"></svg>
+      <div class="wait" id="video-wait">Waiting for camera…</div>
+    </div>
+    <div class="video-foot">
+      <div class="legend" id="video-legend">
+        <span class="c-person"><i class="box-key"></i>Person</span>
+        <span class="c-other"><i class="box-key"></i>Other objects</span>
+      </div>
+      <span class="note" id="video-foot-note"></span>
+    </div>
+  </section>
+
+  <!-- ===================== YOLO view ===================== -->
+  <div class="side" id="side-yolo">
+    <section class="card stats" aria-label="Current numbers">
+      <div class="tile hero"><div class="label">People in view</div><div class="value" id="k-people">–</div></div>
+      <div class="tile"><div class="label">Other objects</div><div class="value" id="k-other">–</div></div>
+      <div class="tile"><div class="label">Frame rate</div><div class="value"><span id="k-fps">–</span><span class="unit">fps</span></div></div>
+      <div class="tile"><div class="label">Detection time</div><div class="value"><span id="k-ms">–</span><span class="unit">ms</span></div></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Objects in view</h2>
+        <div class="legend">
+          <span class="c-person"><i class="bar-key"></i>Person</span>
+          <span class="c-other"><i class="bar-key"></i>Other</span>
+        </div>
+      </div>
+      <svg class="chart" id="bars" role="img" aria-label="Count of detected objects by class"></svg>
+      <details id="table-view">
+        <summary>Table view</summary>
+        <table>
+          <thead><tr><th>Class</th><th class="num">Count</th><th class="num">Avg. confidence</th></tr></thead>
+          <tbody id="table-body"></tbody>
+        </table>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Last 60 seconds</h2>
+        <div class="legend">
+          <span class="c-person"><i class="line-key"></i>People</span>
+          <span class="c-other"><i class="line-key"></i>Other objects</span>
+        </div>
+      </div>
+      <svg class="chart" id="timeline" tabindex="0" role="img" aria-label="People and other objects in view over the last 60 seconds"></svg>
+    </section>
+  </div>
+
+  <!-- ===================== D3 view ===================== -->
+  <div class="side" id="side-d3" hidden>
+    <section class="card stats" aria-label="D3 numbers">
+      <div class="tile"><div class="label">Decision time</div><div class="value"><span id="d-ms">–</span><span class="unit">ms</span></div></div>
+      <div class="tile"><div class="label">Questions</div><div class="value" id="d-q">–</div></div>
+      <div class="tile"><div class="label">Last answer</div><div class="value"><span id="d-age">–</span><span class="unit">s ago</span></div></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Yes / no</h2>
+        <span class="note">probability of yes</span>
+      </div>
+      <svg class="chart" id="d3-yesno" role="img" aria-label="Probability of yes for each question"></svg>
+      <form class="ask" id="ask">
+        <input id="ask-text" maxlength="160" autocomplete="off" placeholder="Ask your own yes/no question…" aria-label="Your own yes/no question">
+        <button type="submit">Ask</button>
+        <button type="button" id="ask-clear" hidden>Remove</button>
+      </form>
+      <div class="notice" id="d3-notice" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Choices</h2>
+        <span class="note">probability of each option</span>
+      </div>
+      <div id="d3-choices"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>Last 60 seconds</h2><span class="note">probability of yes</span></div>
+      <div class="legend" id="d3-legend" style="margin: -4px 0 8px"></div>
+      <svg class="chart" id="d3-timeline" tabindex="0" role="img" aria-label="Probability of yes over the last 60 seconds"></svg>
+    </section>
+  </div>
+</main>
+
+<div class="tooltip" id="tip" hidden></div>
+
+<script src="d3.min.js"></script>
+<script>
+(() => {
+  'use strict';
+  const WINDOW_S = 60;      // timeline length
+  const BUCKET_MS = 250;    // charts refresh 4x per second
+  const MAX_ROWS = 6;       // YOLO bar rows before folding into "more classes"
+  const $ = (id) => document.getElementById(id);
+  const kind = (label) => (label === 'person' ? 'person' : 'other');
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  let mode = 'yolo';
+  let info = null;
+
+  // ================================================================== shared helpers
+  const tip = $('tip');
+  let tipOwner = null;
+  function showTip(owner, header, rows, clientX, clientY) {
+    tipOwner = owner;
+    tip.replaceChildren();
+    if (header) {
+      const h = document.createElement('div');
+      h.className = 'tip-head';
+      h.textContent = header;
+      tip.append(h);
+    }
+    for (const r of rows) {
+      const row = document.createElement('div');
+      row.className = 'tip-row';
+      if (r.cls) {
+        const k = document.createElement('span');
+        k.className = `key ${r.cls}`;
+        row.append(k);
+      }
+      const v = document.createElement('strong');
+      v.textContent = r.value;
+      const l = document.createElement('span');
+      l.className = 'tip-label';
+      l.textContent = r.label;
+      row.append(v, l);
+      tip.append(row);
+    }
+    tip.hidden = false;
+    const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
+    let x = clientX + pad, y = clientY + pad;
+    if (x + w > window.innerWidth - 4) x = clientX - w - pad;
+    if (y + h > window.innerHeight - 4) y = clientY - h - pad;
+    tip.style.transform = `translate(${Math.max(4, x)}px, ${Math.max(4, y)}px)`;
+  }
+  function hideTip(owner) {
+    if (owner === undefined || tipOwner === owner) { tip.hidden = true; tipOwner = null; }
+  }
+
+  // horizontal bar path: square at the baseline, 4px rounded data-end
+  function hbar(x0, x1, y, h) {
+    const w = Math.max(1, x1 - x0), r = Math.min(4, w, h / 2), xe = x0 + w;
+    return `M${x0},${y}H${xe - r}A${r},${r} 0 0 1 ${xe},${y + r}V${y + h - r}A${r},${r} 0 0 1 ${xe - r},${y + h}H${x0}Z`;
+  }
+
+  // shorten an SVG text to a width, with an ellipsis (the full text stays in the tooltip)
+  function fitText(sel, maxW) {
+    sel.each(function () {
+      const full = this.textContent;
+      if (this.getComputedTextLength() <= maxW) return;
+      let n = full.length;
+      while (n > 1 && this.getComputedTextLength() > maxW) this.textContent = `${full.slice(0, --n).trimEnd()}…`;
+    });
+  }
+
+  // ------------------------------------------------------------------ bar chart factory
+  // layout 'side': label left of the bar; 'stacked': label above the bar (for long question texts)
+  function makeBars(el, o) {
+    const svg = d3.select(el);
+    const stacked = o.layout === 'stacked';
+    const barY = stacked ? o.rowH - o.barH - 6 : (o.rowH - o.barH) / 2;
+    const base = svg.append('line').attr('class', 'baseline');
+    const rowsG = svg.append('g');
+    const empty = svg.append('text').attr('class', 'empty').attr('text-anchor', 'middle').attr('dy', '0.32em');
+    const hint = svg.append('text').attr('class', 'empty').attr('dy', '0.32em');
+    let hover = null, last = { rows: [], msg: '' };
+
+    function tipFor(d, cx, cy) {
+      const t = o.tip(d);
+      showTip(el.id, t.header, t.rows, cx, cy);
+    }
+
+    function render(rows = last.rows, emptyMsg = last.msg) {
+      last = { rows, msg: emptyMsg };
+      const W = el.clientWidth || 320;
+      const n = rows.length, H = Math.max(o.minRows || 1, n) * o.rowH;
+      svg.attr('height', H);
+      const x0 = stacked ? 0 : o.labelW;
+      const max = o.max(rows);
+      const x = d3.scaleLinear([0, max], [x0, W - o.valueW]);
+      const t = svg.transition().duration(200).ease(d3.easeCubicOut);
+
+      base.attr('x1', x(0)).attr('x2', x(0)).attr('y1', 0).attr('y2', n * o.rowH)
+        .attr('visibility', n && !o.track ? 'visible' : 'hidden');
+      empty.attr('x', (x0 + W) / 2).attr('y', H / 2).text(n ? '' : emptyMsg);
+      const showHint = o.hint && n > 0 && n < (o.minRows || 1);
+      hint.attr('x', 0).attr('y', n * o.rowH + o.rowH / 2).text(showHint ? o.hint : '');
+
+      const row = rowsG.selectAll('g.row').data(rows, o.key).join(
+        (enter) => {
+          const g = enter.append('g').attr('class', 'row').attr('tabindex', 0)
+            .attr('transform', (d, i) => `translate(0,${i * o.rowH})`).attr('opacity', 0);
+          g.append('rect').attr('class', 'hit').attr('fill', 'transparent').attr('height', o.rowH).attr('rx', 4);
+          if (o.track) g.append('rect').attr('class', 'track').attr('y', barY).attr('height', o.barH).attr('rx', 4);
+          g.append('text').attr('class', 'row-label').attr('dy', '0.32em');
+          g.append('path').attr('d', hbar(x(0), x(0) + 1, barY, o.barH));
+          g.append('text').attr('class', 'value-label').attr('dy', '0.32em')
+            .attr('y', barY + o.barH / 2).attr('x', x(0) + 6);
+          g.on('pointerenter pointermove', (e, d) => { hover = { key: o.key(d), cx: e.clientX, cy: e.clientY }; tipFor(d, e.clientX, e.clientY); })
+            .on('pointerleave blur', () => { hover = null; hideTip(el.id); })
+            .on('focus', function (e, d) {
+              const b = this.getBoundingClientRect();
+              hover = { key: o.key(d), cx: b.right - 60, cy: b.top };
+              tipFor(d, hover.cx, hover.cy);
+            });
+          return g;
+        },
+        (update) => update,
+        (exit) => exit.transition(t).attr('opacity', 0).remove(),
+      );
+      row.attr('aria-label', (d) => `${o.label(d)}: ${o.format(o.value(d))}`);
+      row.transition(t).attr('transform', (d, i) => `translate(0,${i * o.rowH})`).attr('opacity', 1);
+      row.select('.hit').attr('width', W);
+      if (o.track) row.select('.track').attr('x', x(0)).attr('width', x(max) - x(0));
+      const label = row.select('.row-label').text(o.label);
+      if (stacked) label.attr('x', 0).attr('y', 10).attr('text-anchor', 'start');
+      else label.attr('x', o.labelW - 8).attr('y', o.rowH / 2).attr('text-anchor', 'end');
+      fitText(label, stacked ? W - 4 : o.labelW - 12);
+      row.select('path').attr('class', (d) => `bar ${o.cls(d)}`)
+        .transition(t).attr('d', (d) => hbar(x(0), x(o.value(d)), barY, o.barH));
+      row.select('.value-label').text((d) => o.format(o.value(d)))
+        .transition(t).attr('x', (d) => x(o.value(d)) + 6);
+
+      if (hover) {
+        const d = rows.find((r) => o.key(r) === hover.key);
+        if (d) tipFor(d, hover.cx, hover.cy); else { hover = null; hideTip(el.id); }
+      }
+    }
+    return { render };
+  }
+
+  // ------------------------------------------------------------------ timeline factory
+  // history: [{ t, v: { seriesKey: value | null } }]; series: [{ key, label, cls }] (first is drawn on top)
+  function makeTimeline(el, o) {
+    const H = 190, M = { t: 12, r: 40, b: 26, l: 38 };
+    const svg = d3.select(el).attr('height', H);
+    const grid = svg.append('g'), xAxis = svg.append('g');
+    const clipId = `clip-${el.id}`;
+    svg.append('clipPath').attr('id', clipId).append('rect');
+    const plot = svg.append('g').attr('clip-path', `url(#${clipId})`);
+    const crosshair = svg.append('line').attr('class', 'crosshair').attr('visibility', 'hidden');
+    const ends = svg.append('g');
+    const hit = svg.append('rect').attr('fill', 'transparent');
+    let state = null, hover = null;
+
+    function render(history, series, now) {
+      const W = el.clientWidth || 360;
+      const x = d3.scaleLinear([-WINDOW_S, 0], [M.l, W - M.r]);
+      const y = d3.scaleLinear(o.yDomain(history, series), [H - M.b, M.t]);
+      const xs = (d) => x((d.t - now) / 1000);
+      state = { x, y, xs, now, history, series };
+
+      const yt = o.yTicks(y);
+      grid.selectAll('line').data(yt).join('line')
+        .attr('class', (d) => (d === 0 ? 'baseline' : 'gridline'))
+        .attr('x1', M.l).attr('x2', W - M.r).attr('y1', (d) => y(d)).attr('y2', (d) => y(d));
+      grid.selectAll('text').data(yt).join('text')
+        .attr('x', M.l - 8).attr('y', (d) => y(d)).attr('dy', '0.32em').attr('text-anchor', 'end').text(o.yFormat);
+      xAxis.selectAll('text').data([-60, -45, -30, -15, 0]).join('text')
+        .attr('x', (d) => x(d)).attr('y', H - 6)
+        .attr('text-anchor', (d) => (d === -WINDOW_S ? 'start' : d === 0 ? 'end' : 'middle'))
+        .text((d) => (d === 0 ? 'now' : `−${-d} s`));
+      svg.select(`#${clipId} rect`).attr('x', M.l).attr('y', 0).attr('width', W - M.l - M.r + 6).attr('height', H - M.b + 2);
+
+      plot.selectAll('path').data([...series].reverse(), (s) => s.key).join('path')
+        .attr('class', (s) => `line ${s.cls}`)
+        .attr('d', (s) => d3.line().defined((d) => d.v[s.key] != null).x(xs).y((d) => y(d.v[s.key])).curve(o.curve)(history));
+
+      // end dots; values at the ends only when they don't collide (legend + tooltip carry them otherwise)
+      const lastPt = [...history].reverse().find((d) => now - d.t < o.freshMs && series.some((s) => d.v[s.key] != null));
+      const endData = lastPt ? series.filter((s) => lastPt.v[s.key] != null).map((s) => ({ s, v: lastPt.v[s.key] })) : [];
+      ends.selectAll('circle').data([...endData].reverse(), (d) => d.s.key).join('circle')
+        .attr('class', (d) => `end ${d.s.cls}`).attr('r', 4)
+        .attr('cx', lastPt ? xs(lastPt) : 0).attr('cy', (d) => y(d.v));
+      const uniq = [...d3.group(endData, (d) => o.valueFormat(d.v)).values()].map((g) => g[0]);
+      const ys = uniq.map((d) => y(d.v)).sort((a, b) => a - b);
+      const fits = ys.every((v, i) => i === 0 || v - ys[i - 1] >= 14);
+      ends.selectAll('text').data(fits ? uniq : [], (d) => d.s.key).join('text')
+        .attr('class', 'value-label').attr('x', lastPt ? xs(lastPt) + 8 : 0).attr('y', (d) => y(d.v)).attr('dy', '0.32em')
+        .text((d) => o.valueFormat(d.v));
+
+      hit.attr('x', M.l).attr('y', 0).attr('width', W - M.l - M.r).attr('height', H - M.b);
+      renderCrosshair();
+    }
+
+    function renderCrosshair() {
+      const pts = state ? state.history.filter((d) => state.series.some((s) => d.v[s.key] != null)) : [];
+      if (!hover || !pts.length) {
+        crosshair.attr('visibility', 'hidden');
+        hideTip(el.id);
+        return;
+      }
+      const { x, y, xs, now, series } = state;
+      const t = hover.px === null ? now : now + x.invert(hover.px) * 1000;
+      const d = pts[d3.bisector((p) => p.t).center(pts, t)];
+      const cx = xs(d);
+      crosshair.attr('visibility', 'visible').attr('x1', cx).attr('x2', cx).attr('y1', y.range()[1]).attr('y2', y.range()[0]);
+      const ago = Math.round((now - d.t) / 1000);
+      showTip(el.id, ago < 1 ? 'now' : `${ago} s ago`, series.map((s) => ({
+        cls: s.cls, value: d.v[s.key] == null ? '–' : o.valueFormat(d.v[s.key]), label: s.label,
+      })), hover.cx, hover.cy);
+    }
+
+    hit.on('pointermove', (e) => { hover = { px: d3.pointer(e)[0], cx: e.clientX, cy: e.clientY }; renderCrosshair(); })
+      .on('pointerleave', () => { hover = null; renderCrosshair(); });
+    svg.on('focus', function () { const b = this.getBoundingClientRect(); hover = { px: null, cx: b.right - 180, cy: b.top + 8 }; renderCrosshair(); })
+      .on('blur', () => { hover = null; renderCrosshair(); });
+    return { render };
+  }
+
+  // ================================================================== live video + overlay
+  const canvas = $('frame');
+  const g2d = canvas.getContext('2d');
+  const overlay = d3.select('#overlay');
+  let frameW = 0, frameH = 0;
+
+  function sizeVideo(w, h) {
+    if (w === frameW && h === frameH) return;
+    frameW = w; frameH = h;
+    canvas.width = w; canvas.height = h;
+    overlay.attr('viewBox', `0 0 ${w} ${h}`);
+    $('video').style.aspectRatio = `${w} / ${h}`;
+    $('video-wait').hidden = true;
+  }
+
+  // YOLO boxes. dets: [label, confidence, x1, y1, x2, y2] with coordinates in 0..1
+  function drawBoxes(dets) {
+    const W = frameW, H = frameH, CHIP_H = 24;
+    overlay.selectAll('g.det')
+      .data(dets)
+      .join((enter) => {
+        const g = enter.append('g');
+        g.append('rect').attr('class', 'box');
+        g.append('rect').attr('class', 'chip').attr('rx', 4);
+        g.append('text');
+        return g;
+      })
+      .attr('class', (d) => `det ${kind(d[0])}`)
+      .each(function (d) {
+        const g = d3.select(this);
+        const x1 = d[2] * W, y1 = d[3] * H, x2 = d[4] * W, y2 = d[5] * H;
+        g.select('rect.box').attr('x', x1).attr('y', y1).attr('width', x2 - x1).attr('height', y2 - y1);
+        const text = g.select('text').text(`${d[0]} ${Math.round(d[1] * 100)}%`);
+        const tw = text.node().getComputedTextLength();
+        const cx = Math.max(0, Math.min(x1, W - tw - 14));
+        const cy = y1 >= CHIP_H ? y1 - CHIP_H : y1;   // above the box, or inside if at the top edge
+        g.select('rect.chip').attr('x', cx).attr('y', cy).attr('width', tw + 14).attr('height', CHIP_H);
+        text.attr('x', cx + 7).attr('y', cy + 17);
+      });
+  }
+
+  // D3 mode: one chip in the corner saying how fresh the latest decision is
+  function drawD3Chip(text) {
+    overlay.selectAll('g.d3chip').data(text ? [text] : []).join((enter) => {
+      const g = enter.append('g').attr('class', 'd3chip');
+      g.append('rect').attr('rx', 6).attr('x', 10).attr('y', 10).attr('height', 28);
+      g.append('text').attr('x', 22).attr('y', 30);
+      return g;
+    }).each(function (d) {
+      const g = d3.select(this);
+      const tw = g.select('text').text(d).node().getComputedTextLength();
+      g.select('rect').attr('width', tw + 24);
+    });
+  }
+
+  // ================================================================== YOLO view
+  let bucketFrames = [];
+  let perf = { fps: null, ms: null };
+  let current = { byClass: [], people: null, other: null };
+  const yoloHistory = [];   // { t, v: { people, other } }
+  let lastMsgAt = 0;
+
+  function ingestYolo(msg) {
+    bucketFrames.push(msg.dets);
+    perf = { fps: msg.fps, ms: msg.infer_ms };
+  }
+
+  function flushBucket(now) {
+    if (mode !== 'yolo') { bucketFrames = []; return; }
+    if (bucketFrames.length) {
+      const frames = bucketFrames.map((dets) => d3.rollup(dets, (v) => v.length, (d) => d[0]));
+      const labels = new Set(frames.flatMap((m) => [...m.keys()]));
+      const byClass = [];
+      for (const label of labels) {
+        const n = Math.round(d3.median(frames, (m) => m.get(label) || 0));
+        if (n > 0) {
+          const confs = bucketFrames.flatMap((dets) => dets.filter((d) => d[0] === label).map((d) => d[1]));
+          byClass.push({ label, n, conf: d3.mean(confs) });
+        }
+      }
+      byClass.sort((a, b) => d3.descending(a.n, b.n) || d3.ascending(a.label, b.label));
+      const people = byClass.find((d) => d.label === 'person')?.n ?? 0;
+      const other = d3.sum(byClass, (d) => (d.label === 'person' ? 0 : d.n));
+      current = { byClass, people, other };
+      yoloHistory.push({ t: now, v: { people, other } });
+    } else if (performance.now() - lastMsgAt > 1000) {
+      current = { byClass: [], people: null, other: null };
+      perf = { fps: null, ms: null };
+      yoloHistory.push({ t: now, v: { people: null, other: null } });
+    }
+    bucketFrames = [];
+    while (yoloHistory.length && yoloHistory[0].t < now - (WINDOW_S + 1) * 1000) yoloHistory.shift();
+  }
+
+  function foldRows(list) {
+    if (list.length <= MAX_ROWS) return list;
+    const head = list.slice(0, MAX_ROWS - 1), tail = list.slice(MAX_ROWS - 1);
+    return [...head, { label: `${tail.length} more classes`, n: d3.sum(tail, (d) => d.n), conf: d3.mean(tail, (d) => d.conf), folded: true }];
+  }
+
+  const yoloBars = makeBars($('bars'), {
+    layout: 'side', labelW: 104, rowH: 28, barH: 16, valueW: 32, minRows: MAX_ROWS,
+    key: (d) => d.label, label: (d) => d.label, value: (d) => d.n, format: String,
+    cls: (d) => (d.folded ? 'c-other' : `c-${kind(d.label)}`),
+    max: (rows) => Math.max(4, d3.max(rows, (d) => d.n) || 0),
+    tip: (d) => ({ header: null, rows: [
+      { cls: d.folded ? 'c-other' : `c-${kind(d.label)}`, value: d.n, label: d.label },
+      { value: pct(d.conf), label: 'avg. confidence' },
+    ] }),
+  });
+
+  const yoloTimeline = makeTimeline($('timeline'), {
+    yDomain: (h) => [0, Math.max(4, d3.max(h, (d) => Math.max(d.v.people ?? 0, d.v.other ?? 0)) || 0)],
+    yTicks: (y) => { y.nice(); return y.ticks(4).filter(Number.isInteger); },
+    yFormat: (d) => d, valueFormat: (v) => String(v), curve: d3.curveStepAfter, freshMs: 2000,
+  });
+  const YOLO_SERIES = [{ key: 'people', label: 'people', cls: 'c-person' }, { key: 'other', label: 'other objects', cls: 'c-other' }];
+
+  function renderTable() {
+    if (!$('table-view').open) return;
+    const rows = d3.select('#table-body').selectAll('tr').data(current.byClass, (d) => d.label)
+      .join((enter) => {
+        const tr = enter.append('tr');
+        tr.append('td');
+        tr.append('td').attr('class', 'num');
+        tr.append('td').attr('class', 'num');
+        return tr;
+      })
+      .order();
+    rows.select('td:nth-child(1)').text((d) => d.label);
+    rows.select('td:nth-child(2)').text((d) => d.n);
+    rows.select('td:nth-child(3)').text((d) => pct(d.conf));
+  }
+  $('table-view').addEventListener('toggle', renderTable);
+
+  function renderYolo(now) {
+    const fmt = (v) => (v === null || v === undefined ? '–' : String(v));
+    $('k-people').textContent = fmt(current.people);
+    $('k-other').textContent = fmt(current.other);
+    $('k-fps').textContent = perf.fps === null ? '–' : Math.round(perf.fps);
+    $('k-ms').textContent = perf.ms === null ? '–' : Math.round(perf.ms);
+    yoloBars.render(foldRows(current.byClass), current.people === null ? 'No data' : 'Nothing detected right now');
+    renderTable();
+    yoloTimeline.render(yoloHistory, YOLO_SERIES, now);
+  }
+
+  // ================================================================== D3 view
+  let d3Latest = null, d3LastId = null, d3LastAt = 0, d3Status = null;
+  const d3History = [];     // { t, v: { questionId: P(yes) } }
+  const choiceCharts = new Map();
+
+  const yesNoBars = makeBars($('d3-yesno'), {
+    layout: 'stacked', rowH: 42, barH: 14, valueW: 44, minRows: 4, track: true,
+    hint: 'Your own question appears here: ask it below',
+    key: (d) => d.q.id, label: (d) => d.q.label, value: (d) => d.p, format: pct, cls: (d) => d.cls,
+    max: () => 1,
+    tip: (d) => ({ header: d.q.instructions, rows: [{ cls: d.cls, value: pct(d.p), label: 'yes' }] }),
+  });
+
+  const d3Timeline = makeTimeline($('d3-timeline'), {
+    yDomain: () => [0, 1], yTicks: () => [0, 0.25, 0.5, 0.75, 1], yFormat: pct, valueFormat: pct,
+    curve: d3.curveLinear, freshMs: 6000,
+  });
+
+  // yes/no questions take categorical slots 1-4 in order (color follows the question)
+  function yesNoSeries(questions) {
+    return questions.filter((q) => q.type === 'noul').slice(0, 4)
+      .map((q, i) => ({ key: q.id, label: q.label, cls: `c-s${i + 1}`, q }));
+  }
+
+  function ingestD3(latest) {
+    d3Latest = latest;
+    d3LastAt = performance.now();
+    const now = Date.now();
+    const prev = d3History[d3History.length - 1];
+    if (prev && now - prev.t > 5000) d3History.push({ t: prev.t + 1, v: {} });   // gap: don't bridge pauses
+    const v = {};
+    for (const [id, a] of Object.entries(latest.answers)) if (a.type === 'noul') v[id] = a.noul;
+    d3History.push({ t: now, v });
+    while (d3History.length && d3History[0].t < now - (WINDOW_S + 1) * 1000) d3History.shift();
+    renderD3Answers();
+  }
+
+  function d3StatusText() {
+    if (!d3Status) return 'Connecting…';
+    if (d3Status.status === 'unreachable') return 'The D3 worker is loading the model (the very first start compiles GPU kernels, about 2 min)…';
+    if (d3Status.status !== 'ready') return 'D3 is warming up…';
+    if (d3Status.detail) return d3Status.detail;
+    return d3Latest ? '' : 'Asking D3 about the first frame…';
+  }
+
+  function renderD3Answers() {
+    const notice = d3StatusText();
+    $('d3-notice').textContent = notice;
+    $('d3-notice').hidden = !notice || !d3Latest;
+    const latest = d3Latest;
+    const qs = latest ? latest.questions : [];
+    const series = yesNoSeries(qs);
+    const rows = latest ? series.filter((s) => latest.answers[s.key]).map((s) => ({ q: s.q, cls: s.cls, p: latest.answers[s.key].noul })) : [];
+    yesNoBars.render(rows, notice || 'No yes/no questions');
+    $('ask-clear').hidden = !qs.some((q) => q.id === 'custom');
+
+    // legend for the timeline: line keys in series order
+    d3.select('#d3-legend').selectAll('span.lk').data(series, (s) => s.key).join((enter) => {
+      const s = enter.append('span');
+      s.append('i').attr('class', 'line-key');
+      s.append('span').attr('class', 'lk-text');
+      return s;
+    }).attr('class', (s) => `lk ${s.cls}`)
+      .select('.lk-text').text((s) => (s.label.length > 28 ? `${s.label.slice(0, 27)}…` : s.label));
+
+    // choice and score questions: one small bar chart each, the winning option highlighted
+    const blocks = qs.filter((q) => q.type === 'choice' || q.type === 'score');
+    for (const [id, c] of choiceCharts) if (!blocks.some((q) => q.id === id)) { c.div.remove(); choiceCharts.delete(id); }
+    for (const q of blocks) {
+      let c = choiceCharts.get(q.id);
+      if (!c) {
+        const div = d3.select('#d3-choices').append('div').attr('class', 'choice-block');
+        const head = div.append('div').attr('class', 'choice-head');
+        head.append('h3').text(q.label);
+        const note = head.append('span').attr('class', 'note');
+        const svgEl = div.append('svg').attr('class', 'chart').attr('id', `choice-${q.id}`).attr('role', 'img').attr('aria-label', q.label).node();
+        c = {
+          div, note,
+          bars: makeBars(svgEl, {
+            layout: 'side', labelW: 150, rowH: 24, barH: 12, valueW: 44, track: true,
+            key: (d) => d.key, label: (d) => d.name, value: (d) => d.p, format: pct,
+            cls: (d) => (d.win ? 'c-s1' : 'c-muted'), max: () => 1,
+            tip: (d) => ({ header: q.instructions, rows: [{ cls: d.win ? 'c-s1' : 'c-muted', value: pct(d.p), label: d.name }] }),
+          }),
+        };
+        choiceCharts.set(q.id, c);
+      }
+      const a = latest && latest.answers[q.id];
+      let opts = [];
+      if (a && a.probabilities) {
+        const names = q.type === 'score' ? (a.legend || Object.fromEntries(q.criteria.map((n, i) => [String(i), n]))) : q.criteria;
+        const best = d3.greatestIndex(Object.values(a.probabilities));
+        opts = Object.entries(a.probabilities).map(([key, p], i) => ({ key, p, name: names[key] ?? key, win: i === best }));
+      }
+      c.note.text(a && q.type === 'score' ? `score ${a.score.toFixed(1)} of ${opts.length - 1}` : '');
+      c.bars.render(opts, notice || '…');
+    }
+  }
+
+  function renderD3(now) {
+    const latest = d3Latest;
+    $('d-ms').textContent = latest ? latest.ms : '–';
+    $('d-q').textContent = latest ? latest.questions.length : '–';
+    $('d-age').textContent = latest ? ((performance.now() - d3LastAt) / 1000).toFixed(1) : '–';
+    d3Timeline.render(d3History, yesNoSeries(latest ? latest.questions : []), now);
+  }
+
+  $('ask').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = $('ask-text').value.trim();
+    if (!text) return;
+    postJSON('api/d3/custom', { text }).then(() => { $('ask-text').value = ''; });
+  });
+  $('ask-clear').addEventListener('click', () => postJSON('api/d3/custom', { text: '' }));
+
+  // ================================================================== mode switch
+  function postJSON(url, body) {
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then((r) => r.json());
+  }
+
+  function applyMode(m) {
+    if (m === mode) return;
+    mode = m;
+    $('mode-yolo').setAttribute('aria-pressed', String(m === 'yolo'));
+    $('mode-d3').setAttribute('aria-pressed', String(m === 'd3'));
+    $('side-yolo').hidden = m !== 'yolo';
+    $('side-d3').hidden = m !== 'd3';
+    $('video-legend').hidden = m !== 'yolo';
+    hideTip();
+    drawBoxes([]);
+    drawD3Chip(null);
+    describe();
+    renderAll();
+    if (m === 'd3') renderD3Answers();
+  }
+
+  function describe() {
+    const cam = (info && info.camera) || {};
+    const camText = cam.status === 'ok' ? `${cam.name} ${cam.width}×${cam.height}` : `camera ${cam.status || '…'}`;
+    if (mode === 'yolo') {
+      $('sub').textContent = info ? `${info.model} · TensorRT ${info.tensorrt} on the GPU · ${camText}` : '';
+      $('video-note').textContent = 'Boxes drawn with D3.js on every frame';
+      $('video-foot-note').textContent = `80 COCO classes · confidence ≥ ${info ? Math.round(info.conf * 100) : 35}%`;
+    } else {
+      const model = (d3Latest && d3Latest.model) || (info && info.d3 && info.d3.model) || 'd3';
+      $('sub').textContent = `${model} (Decision 3.0, vLLM Semantic Router) · PyTorch on the GPU · ${camText}`;
+      const img = d3Latest ? d3Latest.image.join('×') : '640×360';
+      $('video-note').textContent = `D3 reads a ${img} copy of the newest frame, one request at a time`;
+      $('video-foot-note').textContent = 'Typed decisions about the whole frame, no boxes';
+    }
+  }
+
+  for (const m of ['yolo', 'd3']) {
+    $(`mode-${m}`).addEventListener('click', () => {
+      applyMode(m);
+      postJSON('api/mode', { mode: m }).catch(() => {});
+    });
+  }
+
+  // ================================================================== render loop
+  function renderAll(now = Date.now()) {
+    if (mode === 'yolo') renderYolo(now); else renderD3(now);
+  }
+  new ResizeObserver(() => { renderAll(); if (mode === 'd3') renderD3Answers(); }).observe(document.querySelector('main'));
+  setInterval(() => { const now = Date.now(); flushBucket(now); renderAll(now); }, BUCKET_MS);
+
+  // ================================================================== connection to the Jetson
+  const statusEl = $('status');
+  function setStatus(state, text) {
+    statusEl.className = `status ${state}`;
+    $('status-text').textContent = text;
+  }
+
+  function jpegBlob(b64) {
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: 'image/jpeg' });
+  }
+
+  function onFrame(msg) {
+    if (msg.mode && msg.mode !== mode) applyMode(msg.mode);
+    if (mode === 'yolo') {
+      drawBoxes(msg.dets);
+      ingestYolo(msg);
+    } else if (msg.d3) {
+      const statusChanged = !d3Status || d3Status.status !== msg.d3.status || d3Status.detail !== msg.d3.detail;
+      d3Status = msg.d3;
+      $('d3-switch-note').textContent = msg.d3.status === 'ready' ? 'decisions' : 'loading…';
+      const latest = msg.d3.latest;
+      if (latest && latest.id !== d3LastId) {
+        d3LastId = latest.id;
+        ingestD3(latest);
+        describe();
+      } else if (statusChanged) {
+        renderD3Answers();
+      }
+      drawD3Chip(d3Latest ? `D3 · ${d3Latest.ms} ms · answered ${((performance.now() - d3LastAt) / 1000).toFixed(1)} s ago` : 'D3 · waiting for the first answer');
+    }
+  }
+
+  let pending = null, busy = false;
+  async function pump() {
+    busy = true;
+    while (pending !== null) {
+      const raw = pending;
+      pending = null;           // if frames arrive faster than we draw, skip to the newest
+      let msg;
+      try { msg = JSON.parse(raw); } catch { continue; }
+      let bitmap;
+      try { bitmap = await createImageBitmap(jpegBlob(msg.img)); } catch { continue; }
+      sizeVideo(msg.w, msg.h);
+      g2d.drawImage(bitmap, 0, 0, msg.w, msg.h);
+      bitmap.close();
+      onFrame(msg);
+    }
+    busy = false;
+  }
+
+  const events = new EventSource('events');
+  events.onopen = () => setStatus('live', 'Live');
+  events.onerror = () => setStatus('down', 'Reconnecting…');
+  events.onmessage = (e) => {
+    pending = e.data;
+    lastMsgAt = performance.now();
+    if (statusEl.className !== 'status live') setStatus('live', 'Live');
+    if (!busy) pump();
+  };
+  setInterval(() => {
+    if (events.readyState === EventSource.OPEN && performance.now() - lastMsgAt > 3000) {
+      setStatus('', 'No frames from camera');
+    }
+  }, 1000);
+
+  fetch('api/info').then((r) => r.json()).then((i) => {
+    info = i;
+    if (i.d3) $('d3-switch-note').textContent = i.d3.status === 'ready' ? 'decisions' : 'loading…';
+    if (i.mode && i.mode !== mode) applyMode(i.mode); else describe();
+  }).catch(() => {});
+
+  describe();
+  renderAll();
+})();
+</script>
+</body>
+</html>

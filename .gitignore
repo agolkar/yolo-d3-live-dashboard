@@ -1,0 +1,7 @@
+# Made by setup.sh and demo.sh on the Jetson; never committed
+.d3-venv/
+.export-venv/
+models/
+*.log
+.*.pid
+__pycache__/

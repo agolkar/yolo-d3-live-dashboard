@@ -1,0 +1,21 @@
+{
+  "_comment": "Questions D3 answers about each webcam frame. Types: noul (yes/no), choice (criteria: key -> description), score (criteria: ordered levels). Keep at most 3 noul questions here: the dashboard adds a 4th, your own, live.",
+  "questions": [
+    {"id": "person", "label": "Person in view", "type": "noul",
+     "instructions": "Is there a person in the image?"},
+    {"id": "looking", "label": "Looking at the camera", "type": "noul",
+     "instructions": "Is someone looking at the camera?"},
+    {"id": "phone", "label": "Holding a phone", "type": "noul",
+     "instructions": "Is someone holding a phone?"},
+    {"id": "activity", "label": "What is the person doing?", "type": "choice",
+     "instructions": "What is the person doing?",
+     "criteria": {"computer": "Working at a computer", "phone": "Using a phone", "talking": "Talking or gesturing",
+                  "eating": "Eating or drinking", "none": "No one is there"}},
+    {"id": "scene", "label": "Where is this?", "type": "choice",
+     "instructions": "Where was this photo taken?",
+     "criteria": {"office": "An office or desk", "living": "A living room", "kitchen": "A kitchen", "outdoors": "Outdoors"}},
+    {"id": "light", "label": "How well lit is the scene?", "type": "score",
+     "instructions": "How well lit is the scene?",
+     "criteria": ["Dark", "Dim", "Normal", "Bright"]}
+  ]
+}
