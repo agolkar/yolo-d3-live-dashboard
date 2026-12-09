@@ -19,6 +19,7 @@
     --s2: #f47230;
     --s3: #00b894;
     --s4: #f2a600;
+    --s5: #ee7fac;   /* D1's boxes */
     --muted: #d4d4d4;
     --good: #0aac23;
     --warning: #fbb315;
@@ -38,6 +39,7 @@
       --s2: #e76624;
       --s3: #00a888;
       --s4: #d28e05;
+      --s5: #e24d8b;
       --muted: #474747;
     }
   }
@@ -46,6 +48,7 @@
   .c-other, .c-s2 { --c: var(--s2); }
   .c-s3 { --c: var(--s3); }
   .c-s4 { --c: var(--s4); }
+  .c-s5 { --c: var(--s5); }
   .c-muted { --c: var(--muted); }
 
   * { box-sizing: border-box; }
@@ -79,6 +82,8 @@
   .switch button small { display: block; font-size: 11px; opacity: 0.8; }
   .switch button:hover { color: var(--ink); }
   .switch button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+  .switch button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .switch button:disabled:hover { color: var(--ink-2); }
 
   main {
     display: grid; gap: 16px; padding: 0 24px 24px;
@@ -99,7 +104,9 @@
   .det.other .box { stroke: var(--s2); }
   .det.person .chip { fill: var(--s1); }
   .det.other .chip { fill: var(--s2); }
-  .det text, .d3chip text { fill: #ffffff; font: 600 15px system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .dbox .box { fill: none; stroke: var(--s5); stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .dbox .chip { fill: var(--s5); }
+  .det text, .dbox text, .d3chip text { fill: #ffffff; font: 600 15px system-ui, -apple-system, "Segoe UI", sans-serif; }
   .d3chip rect { fill: rgba(11, 11, 11, 0.72); }
   .video-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
 
@@ -116,6 +123,7 @@
   .tile .label { color: var(--ink-2); font-size: 13px; }
   .tile .value { font-size: 24px; font-weight: 600; line-height: 1.2; }
   .tile.hero { grid-column: 1 / -1; }
+  .stats.dec-stats.four { grid-template-columns: repeat(2, 1fr); }   /* D1 adds its box count: 2 x 2 */
   .tile.hero .value { font-size: 56px; line-height: 1; margin-top: 4px; }
   .unit { font-size: 14px; font-weight: 400; color: var(--ink-2); margin-left: 2px; }
 
@@ -181,6 +189,7 @@
     <div class="switch" role="group" aria-label="Model">
       <button type="button" id="mode-yolo" aria-pressed="true">YOLO26n<small>object detection</small></button>
       <button type="button" id="mode-d3" aria-pressed="false">D3<small id="d3-switch-note">decisions</small></button>
+      <button type="button" id="mode-d1" aria-pressed="false">D1<small id="d1-switch-note">decisions + boxes</small></button>
     </div>
     <div class="status" id="status" role="status" aria-live="polite"><span class="dot"></span><span id="status-text">Connecting…</span></div>
   </div>
@@ -201,6 +210,9 @@
       <div class="legend" id="video-legend">
         <span class="c-person"><i class="box-key"></i>Person</span>
         <span class="c-other"><i class="box-key"></i>Other objects</span>
+      </div>
+      <div class="legend" id="d1-legend" hidden>
+        <span class="c-s5"><i class="box-key"></i><span id="d1-legend-text">Person (D1)</span></span>
       </div>
       <span class="note" id="video-foot-note"></span>
     </div>
@@ -245,12 +257,13 @@
     </section>
   </div>
 
-  <!-- ===================== D3 view ===================== -->
+  <!-- ===================== decision view: D3 and D1 ===================== -->
   <div class="side" id="side-d3" hidden>
-    <section class="card stats" aria-label="D3 numbers">
+    <section class="card stats dec-stats" aria-label="Decision numbers">
       <div class="tile"><div class="label">Decision time</div><div class="value"><span id="d-ms">–</span><span class="unit">ms</span></div></div>
       <div class="tile"><div class="label">Questions</div><div class="value" id="d-q">–</div></div>
       <div class="tile"><div class="label">Last answer</div><div class="value"><span id="d-age">–</span><span class="unit">s ago</span></div></div>
+      <div class="tile" id="d-boxes-tile" hidden><div class="label" id="d-boxes-label">People boxed</div><div class="value" id="d-boxes">–</div></div>
     </section>
 
     <section class="card">
@@ -297,6 +310,13 @@
   const pct = (v) => `${Math.round(v * 100)}%`;
   let mode = 'yolo';
   let info = null;
+  const DEC = ['d3', 'd1'];   // the decision models; one is loaded at a time
+  const isDec = (m) => DEC.includes(m);
+  const MODELS = {
+    d3: { short: 'D3', label: 'd3-lite', caption: 'decisions', family: 'Decision 3.0, vLLM Semantic Router' },
+    d1: { short: 'D1', label: 'd1-2B', caption: 'decisions + boxes', family: 'Liquid AI' },
+  };
+  const cap = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : t);
 
   // ================================================================== shared helpers
   const tip = $('tip');
@@ -563,6 +583,31 @@
     });
   }
 
+  // D1 boxes: [{ box: { top, bottom, left, right } as 0..1, found }], from the frame D1 read last
+  function drawDecBoxes(boxes, label) {
+    const W = frameW, H = frameH, CHIP_H = 24;
+    overlay.selectAll('g.dbox')
+      .data(boxes)
+      .join((enter) => {
+        const g = enter.append('g').attr('class', 'dbox');
+        g.append('rect').attr('class', 'box');
+        g.append('rect').attr('class', 'chip').attr('rx', 4);
+        g.append('text');
+        return g;
+      })
+      .each(function (d) {
+        const g = d3.select(this);
+        const b = d.box, x1 = b.left * W, y1 = b.top * H, x2 = b.right * W, y2 = b.bottom * H;
+        g.select('rect.box').attr('x', x1).attr('y', y1).attr('width', Math.max(0, x2 - x1)).attr('height', Math.max(0, y2 - y1));
+        const text = g.select('text').text(`${label} ${Math.round(d.found * 100)}%`);
+        const tw = text.node().getComputedTextLength();
+        const cx = Math.max(0, Math.min(x1, W - tw - 14));
+        const cy = y1 >= CHIP_H ? y1 - CHIP_H : y1;
+        g.select('rect.chip').attr('x', cx).attr('y', cy).attr('width', tw + 14).attr('height', CHIP_H);
+        text.attr('x', cx + 7).attr('y', cy + 17);
+      });
+  }
+
   // ================================================================== YOLO view
   let bucketFrames = [];
   let perf = { fps: null, ms: null };
@@ -654,9 +699,10 @@
     yoloTimeline.render(yoloHistory, YOLO_SERIES, now);
   }
 
-  // ================================================================== D3 view
-  let d3Latest = null, d3LastId = null, d3LastAt = 0, d3Status = null;
-  const d3History = [];     // { t, v: { questionId: P(yes) } }
+  // ================================================================== decision view (D3 and D1)
+  const newDec = () => ({ latest: null, lastId: null, lastAt: 0, status: null, history: [] });
+  const dec = { d3: newDec(), d1: newDec() };   // per model: its newest answers, status and 60 s history
+  const workers = { d3: null, d1: null };      // worker status per model, for the switch
   const choiceCharts = new Map();
 
   const yesNoBars = makeBars($('d3-yesno'), {
@@ -672,42 +718,63 @@
     curve: d3.curveLinear, freshMs: 6000,
   });
 
-  // yes/no questions take categorical slots 1-4 in order (color follows the question)
+  // yes/no questions take categorical slots 1-4 in order (color follows the question); slot 5 is D1's boxes
   function yesNoSeries(questions) {
     return questions.filter((q) => q.type === 'noul').slice(0, 4)
       .map((q, i) => ({ key: q.id, label: q.label, cls: `c-s${i + 1}`, q }));
   }
 
-  function ingestD3(latest) {
-    d3Latest = latest;
-    d3LastAt = performance.now();
+  // D1's boxes question and its answer (none for D3)
+  function boxesOf(latest) {
+    const q = latest ? latest.questions.find((x) => x.type === 'boxes') : null;
+    const a = q && latest.answers[q.id];
+    return { q, boxes: a && Array.isArray(a.boxes) ? a.boxes : [] };
+  }
+
+  function ingestDec(m, latest) {
+    const d = dec[m];
+    d.latest = latest;
+    d.lastAt = performance.now();
     const now = Date.now();
-    const prev = d3History[d3History.length - 1];
-    if (prev && now - prev.t > 5000) d3History.push({ t: prev.t + 1, v: {} });   // gap: don't bridge pauses
+    const prev = d.history[d.history.length - 1];
+    if (prev && now - prev.t > 5000) d.history.push({ t: prev.t + 1, v: {} });   // gap: don't bridge pauses
     const v = {};
     for (const [id, a] of Object.entries(latest.answers)) if (a.type === 'noul') v[id] = a.noul;
-    d3History.push({ t: now, v });
-    while (d3History.length && d3History[0].t < now - (WINDOW_S + 1) * 1000) d3History.shift();
-    renderD3Answers();
+    d.history.push({ t: now, v });
+    while (d.history.length && d.history[0].t < now - (WINDOW_S + 1) * 1000) d.history.shift();
+    if (m === mode) renderDecAnswers();
   }
 
-  function d3StatusText() {
-    if (!d3Status) return 'Connecting…';
-    if (d3Status.status === 'unreachable') return 'The D3 worker is loading the model (the very first start compiles GPU kernels, about 2 min)…';
-    if (d3Status.status !== 'ready') return 'D3 is warming up…';
-    if (d3Status.detail) return d3Status.detail;
-    return d3Latest ? '' : 'Asking D3 about the first frame…';
+  // a sentence under the yes/no chart while the model is not answering, and a short one inside the charts
+  function decNotice(m) {
+    const d = dec[m], st = d.status, name = (st && st.model) || MODELS[m].label;
+    if (!st) return '';
+    if (st.status === 'not installed') return `${name} is not installed on the Jetson: run ./setup.sh there.`;
+    if (st.status === 'stopped' || st.status === 'loading') {
+      return `Loading ${name} on the GPU. Only one decision model fits in memory, so the other one is unloaded ` +
+        'first; a model\'s very first start also compiles GPU kernels, for a few minutes.';
+    }
+    if (st.status === 'unreachable') return `${name} is not answering; retrying…`;
+    if (st.status === 'error') return `${(st.detail || `${name} stopped with an error`).replace(/[.\s]*$/, '.')} Click ${MODELS[m].short} above to load it again.`;
+    return st.detail || '';
+  }
+  function decShort(m) {
+    const st = dec[m].status;
+    if (!st) return 'Connecting…';
+    return { 'not installed': 'Not installed', stopped: 'Loading the model…', loading: 'Loading the model…',
+      unreachable: 'Not answering…', error: 'Error' }[st.status] || 'Waiting for the first answer…';
   }
 
-  function renderD3Answers() {
-    const notice = d3StatusText();
+  function renderDecAnswers() {
+    if (!isDec(mode)) return;
+    const d = dec[mode], latest = d.latest;
+    const notice = decNotice(mode), short = decShort(mode);
     $('d3-notice').textContent = notice;
-    $('d3-notice').hidden = !notice || !d3Latest;
-    const latest = d3Latest;
+    $('d3-notice').hidden = !notice;
     const qs = latest ? latest.questions : [];
     const series = yesNoSeries(qs);
     const rows = latest ? series.filter((s) => latest.answers[s.key]).map((s) => ({ q: s.q, cls: s.cls, p: latest.answers[s.key].noul })) : [];
-    yesNoBars.render(rows, notice || 'No yes/no questions');
+    yesNoBars.render(rows, latest ? 'No yes/no questions' : short);
     $('ask-clear').hidden = !qs.some((q) => q.id === 'custom');
 
     // legend for the timeline: line keys in series order
@@ -749,25 +816,37 @@
         opts = Object.entries(a.probabilities).map(([key, p], i) => ({ key, p, name: names[key] ?? key, win: i === best }));
       }
       c.note.text(a && q.type === 'score' ? `score ${a.score.toFixed(1)} of ${opts.length - 1}` : '');
-      c.bars.render(opts, notice || '…');
+      c.bars.render(opts, latest ? '…' : short);
+    }
+
+    // D1: how many boxes its boxes question found
+    const { q: bq, boxes } = boxesOf(latest);
+    const showBoxes = mode === 'd1' && !!bq;
+    $('d-boxes-tile').hidden = !showBoxes;
+    $('d1-legend').hidden = !showBoxes;
+    document.querySelector('.dec-stats').classList.toggle('four', showBoxes);
+    if (bq) {
+      $('d-boxes-label').textContent = `${cap(bq.label)} boxes`;
+      $('d-boxes').textContent = boxes.length;
+      $('d1-legend-text').textContent = `${cap(bq.label)} (D1)`;
     }
   }
 
-  function renderD3(now) {
-    const latest = d3Latest;
+  function renderDec(now) {
+    const d = dec[mode], latest = d.latest;
     $('d-ms').textContent = latest ? latest.ms : '–';
-    $('d-q').textContent = latest ? latest.questions.length : '–';
-    $('d-age').textContent = latest ? ((performance.now() - d3LastAt) / 1000).toFixed(1) : '–';
-    d3Timeline.render(d3History, yesNoSeries(latest ? latest.questions : []), now);
+    $('d-q').textContent = latest ? latest.questions.filter((q) => q.type !== 'boxes').length : '–';
+    $('d-age').textContent = latest ? ((performance.now() - d.lastAt) / 1000).toFixed(1) : '–';
+    d3Timeline.render(d.history, yesNoSeries(latest ? latest.questions : []), now);
   }
 
   $('ask').addEventListener('submit', (e) => {
     e.preventDefault();
     const text = $('ask-text').value.trim();
     if (!text) return;
-    postJSON('api/d3/custom', { text }).then(() => { $('ask-text').value = ''; });
+    postJSON('api/custom', { text }).then(() => { $('ask-text').value = ''; });
   });
-  $('ask-clear').addEventListener('click', () => postJSON('api/d3/custom', { text: '' }));
+  $('ask-clear').addEventListener('click', () => postJSON('api/custom', { text: '' }));
 
   // ================================================================== mode switch
   function postJSON(url, body) {
@@ -778,17 +857,31 @@
   function applyMode(m) {
     if (m === mode) return;
     mode = m;
-    $('mode-yolo').setAttribute('aria-pressed', String(m === 'yolo'));
-    $('mode-d3').setAttribute('aria-pressed', String(m === 'd3'));
+    for (const k of ['yolo', ...DEC]) $(`mode-${k}`).setAttribute('aria-pressed', String(m === k));
     $('side-yolo').hidden = m !== 'yolo';
-    $('side-d3').hidden = m !== 'd3';
+    $('side-d3').hidden = !isDec(m);
     $('video-legend').hidden = m !== 'yolo';
+    $('d1-legend').hidden = true;   // shown by renderDecAnswers once D1 has answered a boxes question
     hideTip();
     drawBoxes([]);
+    drawDecBoxes([], '');
     drawD3Chip(null);
     describe();
     renderAll();
-    if (m === 'd3') renderD3Answers();
+    renderDecAnswers();
+  }
+
+  // the switch's small captions say whether each decision model is installed, loading or ready
+  function updateWorkers(w) {
+    for (const m of DEC) {
+      if (!w || !(m in w) || workers[m] === w[m]) continue;
+      workers[m] = w[m];
+      const missing = w[m] === 'not installed';
+      $(`mode-${m}`).disabled = missing;
+      $(`mode-${m}`).title = missing ? `${MODELS[m].label} is not installed: run ./setup.sh` : '';
+      $(`${m}-switch-note`).textContent = missing ? 'not installed'
+        : w[m] === 'loading' || w[m] === 'unreachable' ? 'loading…' : w[m] === 'error' ? 'error' : MODELS[m].caption;
+    }
   }
 
   function describe() {
@@ -799,16 +892,20 @@
       $('video-note').textContent = 'Boxes drawn with D3.js on every frame';
       $('video-foot-note').textContent = `80 COCO classes · confidence ≥ ${info ? Math.round(info.conf * 100) : 35}%`;
     } else {
-      const model = (d3Latest && d3Latest.model) || (info && info.d3 && info.d3.model) || 'd3';
-      $('sub').textContent = `${model} (Decision 3.0, vLLM Semantic Router) · PyTorch on the GPU · ${camText}`;
-      const img = d3Latest ? d3Latest.image.join('×') : '640×360';
-      $('video-note').textContent = `D3 reads a ${img} copy of the newest frame, one request at a time`;
-      $('video-foot-note').textContent = 'Typed decisions about the whole frame, no boxes';
+      const d = dec[mode], M = MODELS[mode];
+      const model = (d.latest && d.latest.model) || (d.status && d.status.model) || M.label;
+      $('sub').textContent = `${model} (${M.family}) · PyTorch on the GPU · ${camText}`;
+      const img = d.latest ? d.latest.image.join('×') : '640×360';
+      $('video-note').textContent = `${M.short} reads a ${img} copy of the newest frame, one request at a time`;
+      $('video-foot-note').textContent = mode === 'd1'
+        ? 'Typed decisions about the whole frame, and boxes from its last answer'
+        : 'Typed decisions about the whole frame, no boxes';
     }
   }
 
-  for (const m of ['yolo', 'd3']) {
+  for (const m of ['yolo', ...DEC]) {
     $(`mode-${m}`).addEventListener('click', () => {
+      if ($(`mode-${m}`).disabled) return;
       applyMode(m);
       postJSON('api/mode', { mode: m }).catch(() => {});
     });
@@ -816,9 +913,9 @@
 
   // ================================================================== render loop
   function renderAll(now = Date.now()) {
-    if (mode === 'yolo') renderYolo(now); else renderD3(now);
+    if (mode === 'yolo') renderYolo(now); else renderDec(now);
   }
-  new ResizeObserver(() => { renderAll(); if (mode === 'd3') renderD3Answers(); }).observe(document.querySelector('main'));
+  new ResizeObserver(() => { renderAll(); renderDecAnswers(); }).observe(document.querySelector('main'));
   setInterval(() => { const now = Date.now(); flushBucket(now); renderAll(now); }, BUCKET_MS);
 
   // ================================================================== connection to the Jetson
@@ -835,23 +932,32 @@
   }
 
   function onFrame(msg) {
+    if (msg.workers) updateWorkers(msg.workers);
     if (msg.mode && msg.mode !== mode) applyMode(msg.mode);
     if (mode === 'yolo') {
       drawBoxes(msg.dets);
       ingestYolo(msg);
-    } else if (msg.d3) {
-      const statusChanged = !d3Status || d3Status.status !== msg.d3.status || d3Status.detail !== msg.d3.detail;
-      d3Status = msg.d3;
-      $('d3-switch-note').textContent = msg.d3.status === 'ready' ? 'decisions' : 'loading…';
-      const latest = msg.d3.latest;
-      if (latest && latest.id !== d3LastId) {
-        d3LastId = latest.id;
-        ingestD3(latest);
+    } else if (msg.decision && msg.decision.name === mode) {
+      const d = dec[mode], s = msg.decision;
+      const statusChanged = !d.status || d.status.status !== s.status || d.status.detail !== s.detail;
+      d.status = s;
+      const latest = s.latest;
+      if (latest && latest.id !== d.lastId) {
+        d.lastId = latest.id;
+        ingestDec(mode, latest);
         describe();
+      } else if (!latest && d.latest && s.status !== 'ready') {
+        d.latest = null;   // the worker was reloaded: its earlier answers are gone
+        renderDecAnswers();
       } else if (statusChanged) {
-        renderD3Answers();
+        renderDecAnswers();
       }
-      drawD3Chip(d3Latest ? `D3 · ${d3Latest.ms} ms · answered ${((performance.now() - d3LastAt) / 1000).toFixed(1)} s ago` : 'D3 · waiting for the first answer');
+      const { q, boxes } = boxesOf(d.latest);
+      drawDecBoxes(mode === 'd1' && q ? boxes : [], q ? q.label : '');
+      const M = MODELS[mode];
+      drawD3Chip(d.latest
+        ? `${M.short} · ${d.latest.ms} ms · answered ${((performance.now() - d.lastAt) / 1000).toFixed(1)} s ago`
+        : `${M.short} · ${{ ready: 'waiting for the first answer', 'not installed': 'not installed', error: 'error' }[s.status] || 'loading…'}`);
     }
   }
 
@@ -890,7 +996,9 @@
 
   fetch('api/info').then((r) => r.json()).then((i) => {
     info = i;
-    if (i.d3) $('d3-switch-note').textContent = i.d3.status === 'ready' ? 'decisions' : 'loading…';
+    const ds = i.decision || {};
+    for (const m of DEC) if (ds[m] && !dec[m].status) dec[m].status = ds[m];
+    updateWorkers(Object.fromEntries(Object.entries(ds).map(([k, v]) => [k, v.status])));
     if (i.mode && i.mode !== mode) applyMode(i.mode); else describe();
   }).catch(() => {});
 

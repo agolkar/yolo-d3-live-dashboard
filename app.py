@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Jetson webcam -> YOLO (TensorRT, GPU) or D3 decisions -> D3.js dashboard in the browser.
+"""Jetson webcam -> YOLO (TensorRT, GPU) or a decision model (D3 or D1) -> D3.js dashboard in the browser.
 
 Runs on the system Python with only what JetPack already ships:
 TensorRT, OpenCV, numpy, and the standard library web server.
-D3 decisions (vLLM Semantic Router, Decision 3.0) come from a separate worker
-process, d3_server.py, that ./demo.sh starts on 127.0.0.1:8899.
+The decision models run in worker processes of their own, which this app starts and stops:
+  d3: d3-lite (vLLM Semantic Router, Decision 3.0), its package's d3_server.py on 127.0.0.1:8899
+  d1: d1-2B (Liquid AI), d1_server.py on 127.0.0.1:8897
+Only one of them is loaded at a time: the board's shared memory does not hold both.
 
-    python3 app.py            # then open http://<jetson-ip>:8080
+    python3 app.py            # then open http://<jetson-ip>:8080 (./demo.sh start runs it in the background)
 
-Settings (environment variables): CAM, CAM_W, CAM_H, CAM_FPS, HOST, PORT, ENGINE,
-CONF, IOU, STREAM_W, JPEG_Q, D3_URL, D3_IMG_W.
+Settings (environment variables): CAM, CAM_W, CAM_H, CAM_FPS, HOST, PORT, ENGINE, CONF, IOU, STREAM_W,
+JPEG_Q, DECIDER, D3_PORT, D1_PORT, D3_IMG_W, D1_BOXES, D1_COMPILE.
 """
 import base64
 import ctypes
 import json
 import os
+import re
+import signal
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -39,10 +45,15 @@ IOU = float(os.environ.get("IOU", 0.45))
 STREAM_W = int(os.environ.get("STREAM_W", 960))
 JPEG_Q = int(os.environ.get("JPEG_Q", 70))
 MODEL_NAME = os.environ.get("MODEL_NAME", "YOLO26n")
-D3_URL = os.environ.get("D3_URL", "http://127.0.0.1:8899")
-D3_IMG_W = int(os.environ.get("D3_IMG_W", 640))
-D3_QUESTIONS = os.path.join(HERE, "d3_questions.json")
-STATE = {"mode": "yolo"}   # "yolo" (detection) or "d3" (decisions), switched from the dashboard
+DECIDER = os.environ.get("DECIDER", "d3").strip().lower()   # decision model loaded at start: d3, d1 or none
+D3_PORT = int(os.environ.get("D3_PORT", 8899))
+D1_PORT = int(os.environ.get("D1_PORT", 8897))
+D3_IMG_W = int(os.environ.get("D3_IMG_W", 640))   # width of the frame copy a decision model reads (D3 and D1)
+D1_BOXES = os.environ.get("D1_BOXES", "Every person.").strip()   # D1's boxes question; empty: none
+D1_BOXES_MAX = 8
+D1_COMPILE = os.environ.get("D1_COMPILE", "0") == "1"
+QUESTIONS = os.path.join(HERE, "d3_questions.json")   # the questions both decision models answer
+STATE = {"mode": "yolo"}   # "yolo" (detection), "d3" or "d1" (decisions), switched from the dashboard
 
 COCO = [c.replace("_", " ") for c in (
     "person bicycle car motorcycle airplane bus train truck boat traffic_light fire_hydrant "
@@ -235,26 +246,155 @@ class Hub:
             return self.msg, self.seq
 
 
-# --------------------------------------------------------------------------- D3 decisions
-class D3Client(threading.Thread):
-    """In D3 mode, sends the newest frame plus the question set to the D3 worker, one request at a time."""
+# --------------------------------------------------------------------------- decision workers
+class Worker:
+    """A decision model's server process. This app starts and stops it; it runs in a session of its own
+    (so stopping it also stops what it spawned) and leaves its pid in .<name>.pid for ./demo.sh."""
+
+    def __init__(self, name, label, python, script, model_dir, port, extra_args=(), env=None, needs=()):
+        self.name, self.label, self.port = name, label, port
+        self.python, self.script, self.model_dir = python, script, model_dir
+        self.extra_args, self.env, self.needs = list(extra_args), dict(env or {}), list(needs)
+        self.url = f"http://127.0.0.1:{port}"
+        self.log = os.path.join(HERE, f"{name}.log")
+        self.pidfile = os.path.join(HERE, f".{name}.pid")
+        self.proc, self.pid, self.generation = None, None, 0
+        self.stopping = False   # a stop asked for by this app is not a crash
+        self._adopt()
+
+    def installed(self):
+        return all(os.path.exists(os.path.join(HERE, p)) for p in (self.python, self.script, *self.needs))
+
+    def _alive(self, pid):
+        """Whether pid is still this worker (a pid from an old pidfile may belong to another process by now)."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return os.path.basename(self.script).encode() in f.read()
+        except OSError:
+            return False
+
+    def _adopt(self):
+        """A worker left running by an earlier app.py (e.g. after a crash) is reused rather than loaded twice."""
+        try:
+            with open(self.pidfile) as f:
+                pid = int(f.read().strip())
+        except (OSError, ValueError):
+            return
+        if self._alive(pid):
+            self.pid, self.generation = pid, 1
+            print(f"{self.name}: worker already running (pid {pid}), reusing it", flush=True)
+        else:
+            self._forget()
+
+    def _forget(self):
+        self.proc = self.pid = None
+        try:
+            os.remove(self.pidfile)
+        except OSError:
+            pass
+
+    def running(self):
+        if self.proc is not None:
+            return self.proc.poll() is None
+        return self.pid is not None and self._alive(self.pid)
+
+    def exit_code(self):
+        """The exit code of a worker this app started that has stopped by itself, else None."""
+        return self.proc.poll() if self.proc is not None and not self.stopping else None
+
+    def start(self):
+        if self.running() or not self.installed():
+            return
+        cmd = [self.python, self.script, "--model", self.model_dir, "--device", "cuda:0",
+               "--host", "127.0.0.1", "--port", str(self.port), *self.extra_args]
+        with open(self.log, "wb") as log:
+            self.proc = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL, stdout=log,
+                                         stderr=subprocess.STDOUT, env={**os.environ, **self.env},
+                                         start_new_session=True)
+        self.pid, self.stopping = self.proc.pid, False
+        self.generation += 1
+        with open(self.pidfile, "w") as f:
+            f.write(str(self.pid))
+        print(f"{self.name}: worker started (pid {self.pid})", flush=True)
+
+    def stop(self, timeout=15):
+        """TERM to the worker's process group, KILL after `timeout` s; frees its share of the GPU memory."""
+        if self.pid is None:
+            return
+        self.stopping = True
+        if self.running():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(self.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                deadline = time.time() + timeout
+                while self.running() and time.time() < deadline:
+                    time.sleep(0.2)
+                if not self.running():
+                    break
+            print(f"{self.name}: worker stopped", flush=True)
+        self._forget()
+
+
+class Deciders:
+    """Keeps at most one decision worker loaded: selecting one stops the other first, then starts it.
+    Selecting a worker whose model failed to load (failed(name)) restarts it."""
+
+    def __init__(self, workers):
+        self.workers = workers
+        self.failed = lambda name: False
+        self.target, self.kick = None, 0
+        self.cond = threading.Condition()
+        self.lock = threading.Lock()   # around every start/stop
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def select(self, name):
+        with self.cond:
+            self.target, self.kick = name, self.kick + 1
+            self.cond.notify_all()
+
+    def _run(self):
+        done = (None, 0)
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: (self.target, self.kick) != done)
+                done = (self.target, self.kick)
+            with self.lock:
+                for name, w in self.workers.items():
+                    if name != done[0] and w.running():
+                        w.stop()
+                w = self.workers.get(done[0])
+                if w is not None and w.running() and self.failed(done[0]):
+                    w.stop()
+                if w is not None and not w.running():
+                    w.start()
+
+    def stop_all(self):
+        with self.lock:
+            for w in self.workers.values():
+                w.stop()
+
+
+class Questions:
+    """The questions both decision models answer (d3_questions.json), the user's own yes/no question,
+    and for D1 its boxes question."""
 
     MAX_CUSTOM = 160
 
-    def __init__(self, cam, hub):
-        super().__init__(daemon=True)
-        self.cam, self.hub = cam, hub
-        with open(D3_QUESTIONS) as f:
+    def __init__(self):
+        with open(QUESTIONS) as f:
             self.base = json.load(f)["questions"]
         self.custom = None
-        self.status = "starting"    # starting | ready | unreachable | error
-        self.detail = ""
-        self.model = None
-        self.latest = None          # newest answer set, as sent to the browsers
-        self.count = 0
-
-    def questions(self):
-        return self.base + ([self.custom] if self.custom else [])
+        label = re.sub(r"^(every|all)\s+", "", D1_BOXES, flags=re.I).rstrip(" .?!") or "object"
+        self.boxes = ({"id": "d1_boxes", "label": label, "type": "boxes", "instructions": D1_BOXES,
+                       "max": D1_BOXES_MAX} if D1_BOXES else None)
 
     def set_custom(self, text):
         text = " ".join(str(text or "").split())[: self.MAX_CUSTOM]
@@ -262,26 +402,79 @@ class D3Client(threading.Thread):
             text += "?"
         self.custom = {"id": "custom", "label": text, "type": "noul", "instructions": text} if text else None
 
+    def for_model(self, name):
+        qs = self.base + ([self.custom] if self.custom else [])
+        if name == "d1" and self.boxes:
+            qs = qs + [self.boxes]
+        return qs
+
+
+def request_body(questions, jpg):
+    """A /v1/systemone request: the frame as a data URL and the questions by id, in the schema both servers read."""
+    keys = ("type", "instructions", "criteria", "multiple", "max", "range", "step")
+    return {
+        "state": "A frame from a live webcam.",
+        "images": ["data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")],
+        "questions": {q["id"]: {k: q[k] for k in keys if k in q} for q in questions},
+    }
+
+
+class DecisionClient(threading.Thread):
+    """While its model's mode is on and a browser watches, sends the newest frame and the questions to the
+    model's worker, one request at a time. Its status: not installed | stopped | loading | ready | unreachable
+    | error."""
+
+    def __init__(self, worker, cam, hub, questions):
+        super().__init__(daemon=True)
+        self.worker, self.cam, self.hub, self.qs = worker, cam, hub, questions
+        self.status, self.detail = "stopped", ""
+        self.model = None
+        self.latest = None          # newest answer set, as sent to the browsers
+        self.count = 0
+        self.gen = None             # the worker start this status is about
+
+    def questions(self):
+        return self.qs.for_model(self.worker.name)
+
+    def _sync(self):
+        """Status from the worker process: whether it is installed, running, newly started or gone."""
+        w = self.worker
+        if not w.installed():
+            self.status, self.detail = "not installed", ""
+            return False
+        if not w.running():
+            code = w.exit_code()
+            if code is not None:
+                self.status, self.detail = "error", f"the {w.label} worker stopped (exit code {code}); see {w.name}.log"
+            else:
+                self.status, self.detail = "stopped", ""
+            self.gen = None
+            return False
+        if w.generation != self.gen:
+            self.gen, self.latest, self.status, self.detail = w.generation, None, "loading", ""
+        return True
+
     def _health(self):
         try:
-            with urllib.request.urlopen(D3_URL + "/health", timeout=2) as r:
+            with urllib.request.urlopen(self.worker.url + "/health", timeout=2) as r:
                 h = json.load(r)
-            self.model = h.get("model")
-            self.status, self.detail = ("ready", "") if h.get("status") == "ready" else ("starting", "")
+            self.model = h.get("model") or self.model
+            st = h.get("status")
+            if st == "ready":
+                self.status, self.detail = "ready", ""
+            elif st == "error":
+                self.status, self.detail = "error", str(h.get("detail") or "the model failed to load")
+            else:
+                self.status = "loading"
         except (urllib.error.URLError, OSError, ValueError):
-            self.status = "unreachable"
+            self.status = "loading"   # not listening yet: still starting
 
     def _ask(self, frame):
         h, w = frame.shape[:2]
         small = cv2.resize(frame, (D3_IMG_W, round(h * D3_IMG_W / w)), interpolation=cv2.INTER_AREA)
         ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 90])
         qs = self.questions()
-        body = {
-            "state": "A frame from a live webcam.",
-            "images": ["data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode("ascii")],
-            "questions": {q["id"]: {k: q[k] for k in ("type", "instructions", "criteria") if k in q} for q in qs},
-        }
-        req = urllib.request.Request(D3_URL + "/v1/systemone", data=json.dumps(body).encode(),
+        req = urllib.request.Request(self.worker.url + "/v1/systemone", data=json.dumps(request_body(qs, jpg.tobytes())).encode(),
                                      headers={"Content-Type": "application/json"})
         t0 = time.perf_counter()
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -296,10 +489,13 @@ class D3Client(threading.Thread):
     def run(self):
         seq, next_health = 0, 0.0
         while True:
+            if not self._sync():
+                time.sleep(0.5)
+                continue
             if self.status != "ready" and time.time() >= next_health:
                 self._health()
-                next_health = time.time() + 3
-            if STATE["mode"] != "d3" or self.hub.clients == 0 or self.status != "ready":
+                next_health = time.time() + 2
+            if STATE["mode"] != self.worker.name or self.hub.clients == 0 or self.status != "ready":
                 time.sleep(0.2)
                 continue
             frame, seq = self.cam.wait(seq)
@@ -307,17 +503,33 @@ class D3Client(threading.Thread):
                 self._ask(frame)
                 self.detail = ""
             except urllib.error.HTTPError as e:
-                self.detail = f"D3 worker answered {e.code}: {e.read()[:300].decode(errors='replace')}"
+                self.detail = f"the {self.worker.label} worker answered {e.code}: {e.read()[:300].decode(errors='replace')}"
                 time.sleep(2)
             except (urllib.error.URLError, OSError, ValueError) as e:
                 self.status, self.detail = "unreachable", str(e)
 
     def public(self):
-        return {"status": self.status, "detail": self.detail, "model": self.model,
-                "questions": self.questions()}
+        return {"name": self.worker.name, "label": self.worker.label, "status": self.status, "detail": self.detail,
+                "model": self.model, "installed": self.worker.installed(), "questions": self.questions()}
+
+    def stream(self):
+        return {"name": self.worker.name, "label": self.worker.label, "status": self.status, "detail": self.detail,
+                "model": self.model, "latest": self.latest}
 
 
-def pipeline(cam, det, hub, d3c):
+def make_workers():
+    d1_args = ["--compile"] if D1_COMPILE else []
+    return {
+        "d3": Worker("d3", "d3-lite", ".d3-venv/bin/python", "models/d3-lite/d3_server.py", "models/d3-lite", D3_PORT,
+                     # the fused kernels are AMD-only; TRITON_CACHE_AUTOTUNING keeps kernel tuning across restarts
+                     env={"D3_FUSED": "0", "TRITON_CACHE_AUTOTUNING": "1"}),
+        "d1": Worker("d1", "d1-2B", ".d1-venv/bin/python", "d1_server.py", "models/d1-2B", D1_PORT, d1_args,
+                     env={"TRITON_CACHE_AUTOTUNING": "1", "HF_HUB_OFFLINE": "1"},
+                     needs=["models/d1-2B/config.json", "models/d1-2B/model.safetensors"]),
+    }
+
+
+def pipeline(cam, det, hub, clients):
     seq, fps, t_prev = 0, 0.0, time.perf_counter()
     while True:
         frame, seq = cam.wait(seq)
@@ -326,7 +538,7 @@ def pipeline(cam, det, hub, d3c):
             continue
         mode = STATE["mode"]
         t0 = time.perf_counter()
-        dets = det.detect(frame) if mode == "yolo" else []   # YOLO pauses while D3 has the GPU
+        dets = det.detect(frame) if mode == "yolo" else []   # YOLO pauses while a decision model has the GPU
         infer_ms = (time.perf_counter() - t0) * 1000 if mode == "yolo" else None
         now = time.perf_counter()
         fps = 1 / max(now - t_prev, 1e-6) if fps == 0 else 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
@@ -341,14 +553,15 @@ def pipeline(cam, det, hub, d3c):
             "t": time.time() * 1000, "w": sw, "h": sh, "mode": mode,
             "fps": round(fps, 1), "infer_ms": None if infer_ms is None else round(infer_ms, 1),
             "dets": dets, "img": base64.b64encode(jpg.tobytes()).decode("ascii"),
+            "workers": {name: c.status for name, c in clients.items()},
         }
-        if mode == "d3":
-            msg["d3"] = {"status": d3c.status, "detail": d3c.detail, "latest": d3c.latest}
+        if mode in clients:
+            msg["decision"] = clients[mode].stream()
         hub.publish(json.dumps(msg, separators=(",", ":")).encode())
 
 
 # --------------------------------------------------------------------------- web server
-def make_handler(hub, info, d3c):
+def make_handler(hub, info, clients, deciders, questions):
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=STATIC, **kw)
@@ -383,14 +596,21 @@ def make_handler(hub, info, d3c):
                 data = json.loads(self.rfile.read(n) or b"{}")
             except (ValueError, OSError):
                 return self._json({"error": "send a JSON object"}, 400)
+            if not isinstance(data, dict):
+                return self._json({"error": "send a JSON object"}, 400)
             if path == "/api/mode":
-                if data.get("mode") not in ("yolo", "d3"):
-                    return self._json({"error": "mode must be yolo or d3"}, 400)
-                STATE["mode"] = data["mode"]
+                mode = data.get("mode")
+                if mode != "yolo" and mode not in clients:
+                    return self._json({"error": f"mode must be one of yolo, {', '.join(clients)}"}, 400)
+                if mode in clients:
+                    if not clients[mode].worker.installed():
+                        return self._json({"error": f"{clients[mode].worker.label} is not installed: run ./setup.sh"}, 409)
+                    deciders.select(mode)   # loads it, unloading the other decision model first
+                STATE["mode"] = mode
                 return self._json({"mode": STATE["mode"]})
-            if path == "/api/d3/custom":
-                d3c.set_custom(data.get("text", ""))
-                return self._json(d3c.public())
+            if path in ("/api/custom", "/api/d3/custom"):
+                questions.set_custom(data.get("text", ""))
+                return self._json({"custom": questions.custom})
             return self._json({"error": "not found"}, 404)
 
         def _events(self):
@@ -419,30 +639,55 @@ def make_handler(hub, info, d3c):
 
 
 def main():
-    det = TrtYolo(ENGINE)
+    workers = make_workers()
+    deciders = Deciders(workers)
+
+    def shutdown(*_):
+        print("stopping the decision workers", flush=True)
+        deciders.stop_all()
+        os._exit(0)  # skip interpreter teardown while the camera thread is inside OpenCV
+
+    signal.signal(signal.SIGTERM, shutdown)
+    det = TrtYolo(ENGINE)   # first: if the engine is missing, no worker has been started
     print(f"engine: {ENGINE} (input {det.in_w}x{det.in_h}, TensorRT {trt.__version__})", flush=True)
+    if DECIDER in workers and workers[DECIDER].installed():
+        deciders.select(DECIDER)   # loads in the background
+    elif DECIDER not in ("none", ""):
+        print(f"decision model {DECIDER!r}: not available (installed: "
+              f"{', '.join(n for n, w in workers.items() if w.installed()) or 'none'})", flush=True)
     cam = Camera()
     cam.start()
     hub = Hub()
-    d3c = D3Client(cam, hub)
-    d3c.start()
-    threading.Thread(target=pipeline, args=(cam, det, hub, d3c), daemon=True).start()
+    questions = Questions()
+    clients = {name: DecisionClient(w, cam, hub, questions) for name, w in workers.items()}
+    deciders.failed = lambda name: clients[name].status == "error"
+    for c in clients.values():
+        c.start()
+    threading.Thread(target=pipeline, args=(cam, det, hub, clients), daemon=True).start()
 
     def info():
         return {"model": MODEL_NAME, "engine": os.path.basename(ENGINE),
                 "tensorrt": trt.__version__, "input": [det.in_w, det.in_h],
                 "conf": CONF, "camera": cam.info, "stream_width": STREAM_W,
-                "mode": STATE["mode"], "d3": d3c.public()}
+                "mode": STATE["mode"], "decision": {name: c.public() for name, c in clients.items()}}
 
-    server = ThreadingHTTPServer((HOST, PORT), make_handler(hub, info, d3c))
+    server = ThreadingHTTPServer((HOST, PORT), make_handler(hub, info, clients, deciders, questions))
     server.daemon_threads = True
     print(f"dashboard: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
-    os._exit(0)  # skip interpreter teardown while the camera thread is inside OpenCV
+    shutdown()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # Startup failed after a worker was started: don't leave it loading in the background.
+        import traceback
+        traceback.print_exc()
+        for w in make_workers().values():   # each finds its running worker through its pidfile
+            w.stop()
+        sys.exit(1)
